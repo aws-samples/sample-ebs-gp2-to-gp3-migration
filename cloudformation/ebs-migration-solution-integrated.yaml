@@ -1,0 +1,2020 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Complete EBS GP2 to GP3 Migration Solution - Integrated Headless Architecture'
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address for migration notifications
+    Default: admin@example.com
+  
+  EnableMigration:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable migration workflow (Step Functions, migration Lambdas, DynamoDB tables)
+  
+  EnableSafeMode:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable safe mode with throttling for production environments
+  
+  DefaultBatchSize:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 50
+    Description: Default batch size for volume migrations
+  
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+    Description: CloudWatch Logs retention period
+  
+  EnableGovernance:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable governance features (Config rules, EventBridge, compliance monitoring)
+  
+  EnableSCPDeployment:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Deploy SCP to prevent GP2 creation (requires Organizations admin permissions)
+  
+  ComplianceNotificationEmail:
+    Type: String
+    Description: Email for compliance violation notifications
+    Default: compliance@example.com
+  
+  AutoApprovalThreshold:
+    Type: Number
+    Default: 5.0
+    MinValue: 0.0
+    MaxValue: 100.0
+    Description: Minimum monthly savings ($) for auto-approval of migrations
+  
+  EnableScheduledDiscovery:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable weekly scheduled discovery and cost analysis
+  
+  S3Bucket:
+    Type: String
+    Description: S3 bucket containing Lambda function code
+  
+  S3KeyPrefix:
+    Type: String
+    Description: S3 key prefix for Lambda function code
+  
+  ProjectName:
+    Type: String
+    Default: EBS-GP2-GP3-Migration
+    Description: Project name for cost tracking tags
+  
+  CostCenter:
+    Type: String
+    Default: Infrastructure
+    Description: Cost center for billing allocation
+  
+  Owner:
+    Type: String
+    Default: CloudOps
+    Description: Team or individual responsible for this deployment
+  
+  NotificationBatchInterval:
+    Type: String
+    Default: '1h'
+    AllowedValues: ['1h', '6h', '24h']
+    Description: Batch interval for compliance notifications (1h, 6h, or 24h)
+
+Conditions:
+  DeployMigration: !Equals [!Ref EnableMigration, 'true']
+  DeployGovernance: !Equals [!Ref EnableGovernance, 'true']
+  DeploySCP: !Equals [!Ref EnableSCPDeployment, 'true']
+  EnableScheduling: !Equals [!Ref EnableScheduledDiscovery, 'true']
+  BatchInterval1h: !Equals [!Ref NotificationBatchInterval, '1h']
+  BatchInterval6h: !Equals [!Ref NotificationBatchInterval, '6h']
+
+Resources:
+  # ============================================================================
+  # PHASE 2: Security Hardening - AWS KMS Customer-Managed Key
+  # ============================================================================
+  
+  # AWS KMS Key for encrypting DynamoDB, CloudWatch Logs, Lambda environment variables
+  MigrationKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Customer-managed key for EBS GP2 to GP3 Migration Solution
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          # AWS default key policy — delegates key access control to IAM policies.
+          # Required to prevent permanent lockout if key policy needs future changes.
+          # See: https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          
+          # Allow CloudWatch Logs to use the key
+          - Sid: Allow CloudWatch Logs
+            Effect: Allow
+            Principal:
+              Service: !Sub 'logs.${AWS::Region}.amazonaws.com'
+            Action:
+              - 'kms:Encrypt'
+              - 'kms:Decrypt'
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - 'kms:CreateGrant'
+              - 'kms:DescribeKey'
+            Resource: '*'
+            Condition:
+              ArnLike:
+                'kms:EncryptionContext:aws:logs:arn': !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*'
+          
+          # Allow DynamoDB to use the key
+          - Sid: Allow DynamoDB
+            Effect: Allow
+            Principal:
+              Service: dynamodb.amazonaws.com
+            Action:
+              - 'kms:Encrypt'
+              - 'kms:Decrypt'
+              - 'kms:ReEncrypt*'
+              - 'kms:GenerateDataKey*'
+              - 'kms:CreateGrant'
+              - 'kms:DescribeKey'
+            Resource: '*'
+          
+          # Allow Lambda to use the key
+          - Sid: Allow Lambda
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:DescribeKey'
+            Resource: '*'
+          
+          # Allow SNS to use the key
+          - Sid: Allow SNS
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action:
+              - 'kms:Decrypt'
+              - 'kms:GenerateDataKey'
+            Resource: '*'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Component
+          Value: Encryption
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: Owner
+          Value: !Ref Owner
+
+  # AWS KMS Key Alias for easier reference
+  MigrationKMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/ebs-migration-${AWS::StackName}'
+      TargetKeyId: !Ref MigrationKMSKey
+
+  # ============================================================================
+  # PHASE 2: Lambda Dead Letter Queue
+  # ============================================================================
+  
+  # SNS Topic for Lambda Dead Letter Queue
+  LambdaDLQTopic:
+    Type: AWS::SNS::Topic
+    Condition: DeployMigration
+    Properties:
+      TopicName: !Sub 'ebs-migration-lambda-dlq-${AWS::StackName}'
+      DisplayName: EBS Migration Lambda Dead Letter Queue
+      KmsMasterKeyId: !Ref MigrationKMSKey
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Component
+          Value: LambdaDLQ
+        - Key: CostCenter
+          Value: !Ref CostCenter
+        - Key: Owner
+          Value: !Ref Owner
+
+  LambdaDLQSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: DeployMigration
+    Properties:
+      Protocol: email
+      TopicArn: !Ref LambdaDLQTopic
+      Endpoint: !Ref NotificationEmail
+
+  # SNS Topic Policy to allow Lambda service to publish to DLQ and enforce TLS
+  LambdaDLQTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: DeployMigration
+    Properties:
+      Topics:
+        - !Ref LambdaDLQTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowLambdaServiceToPublish
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - sns:Publish
+            Resource: !Ref LambdaDLQTopic
+            Condition:
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+          - Sid: EnforceSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sns:Publish'
+            Resource: !Ref LambdaDLQTopic
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # ============================================================================
+  # DynamoDB Tables
+  # ============================================================================
+  
+  # DynamoDB Table for Job Tracking
+  MigrationJobsTable:
+    Type: AWS::DynamoDB::Table
+    Condition: DeployMigration
+    Properties:
+      TableName: ebs-migration-jobs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref MigrationKMSKey
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: JobTracking
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # Phase 2: Volume Completion Tracking Table
+  VolumeCompletionTrackingTable:
+    Type: AWS::DynamoDB::Table
+    Condition: DeployMigration
+    Properties:
+      TableName: ebs-volume-completion-tracking
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+        - AttributeName: volume_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+        - AttributeName: volume_id
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref MigrationKMSKey
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: CompletionTracking
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # Volume Processing State Table (Fix for duplicate processing)
+  VolumeProcessingStateTable:
+    Type: AWS::DynamoDB::Table
+    Condition: DeployMigration
+    Properties:
+      TableName: ebs-volume-processing-state
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: volume_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: volume_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref MigrationKMSKey
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: VolumeState
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # Pending Notifications Table (Batch notifications)
+  PendingNotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Condition: DeployGovernance
+    Properties:
+      TableName: ebs-pending-notifications
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: volume_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: volume_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref MigrationKMSKey
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: BatchNotifications
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # S3 Bucket for Migration Logs Access Logging
+  MigrationLogsAccessLogBucket:
+    Type: AWS::S3::Bucket
+    Condition: DeployMigration
+    Properties:
+      BucketName: !Sub 'ebs-logs-access-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldAccessLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: AccessLogStorage
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # S3 Bucket for Migration Logs
+  MigrationLogsBucket:
+    Type: AWS::S3::Bucket
+    Condition: DeployMigration
+    DependsOn: MigrationLogsAccessLogBucket
+    Properties:
+      BucketName: !Sub 'ebs-logs-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: 'aws:kms'
+              KMSMasterKeyID: !GetAtt MigrationKMSKey.Arn
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref MigrationLogsAccessLogBucket
+        LogFilePrefix: access-logs/
+      ObjectLockEnabled: false
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldLogs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: LogStorage
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # Enforce TLS for MigrationLogsAccessLogBucket
+  MigrationLogsAccessLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: DeployMigration
+    Properties:
+      Bucket: !Ref MigrationLogsAccessLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt MigrationLogsAccessLogBucket.Arn
+              - !Sub '${MigrationLogsAccessLogBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # Enforce TLS for MigrationLogsBucket
+  MigrationLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: DeployMigration
+    Properties:
+      Bucket: !Ref MigrationLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt MigrationLogsBucket.Arn
+              - !Sub '${MigrationLogsBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # SNS Topics for Notifications
+  MigrationNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Condition: DeployMigration
+    Properties:
+      TopicName: !Sub 'ebs-migration-notifications-${AWS::StackName}'
+      DisplayName: EBS GP2 to GP3 Migration Notifications
+      KmsMasterKeyId: alias/aws/sns
+
+  MigrationNotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: DeployMigration
+    Properties:
+      Protocol: email
+      TopicArn: !Ref MigrationNotificationsTopic
+      Endpoint: !Ref NotificationEmail
+
+  ComplianceNotificationsTopic:
+    Type: AWS::SNS::Topic
+    Condition: DeployGovernance
+    Properties:
+      TopicName: !Sub 'ebs-compliance-notifications-${AWS::StackName}'
+      DisplayName: EBS GP2 Compliance Violations
+      KmsMasterKeyId: alias/aws/sns
+
+  # Enforce TLS for MigrationNotificationsTopic
+  MigrationNotificationsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: DeployMigration
+    Properties:
+      Topics:
+        - !Ref MigrationNotificationsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sns:Publish'
+            Resource: !Ref MigrationNotificationsTopic
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # Enforce TLS for ComplianceNotificationsTopic
+  ComplianceNotificationsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: DeployGovernance
+    Properties:
+      Topics:
+        - !Ref ComplianceNotificationsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sns:Publish'
+            Resource: !Ref ComplianceNotificationsTopic
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  ComplianceNotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: DeployGovernance
+    Properties:
+      Protocol: email
+      TopicArn: !Ref ComplianceNotificationsTopic
+      Endpoint: !Ref ComplianceNotificationEmail
+
+  # IAM Role for Migration Lambda Functions
+  MigrationLambdaRole:
+    Type: AWS::IAM::Role
+    Condition: DeployMigration
+    Properties:
+      RoleName: !Sub 'EBSMigrationLambdaRole-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EBSMigrationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Resource: '*' — ec2:Describe*, pricing:GetProducts, ssm:DescribeInstanceInformation,
+              # and cloudwatch:PutMetricData do not support resource-level permissions per AWS
+              # Service Authorization Reference. servicequotas:GetServiceQuota supports quota ARNs
+              # but multiple quota codes are queried dynamically. ec2:ModifyVolume and ec2:CreateTags
+              # support volume ARNs but volumes are discovered dynamically across all regions at
+              # runtime. Account-wide access is required for operational reasons.
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeRegions
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeVolumesModifications
+                  - ec2:ModifyVolume
+                  - ec2:CreateTags
+                  - pricing:GetProducts
+                  - servicequotas:GetServiceQuota
+                  - ssm:DescribeInstanceInformation
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+              # lambda:InvokeFunction scoped to specific functions deployed by this stack
+              # Using !Sub with known function names to avoid circular dependency with Lambda resources
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-cost-analyzer'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-volume-discoverer'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-migration-orchestrator'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-output-formatter'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-csv-report-generator'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-completion-tracker'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-progress-notifier'
+                  - !If [DeployGovernance, !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-compliance-monitor', !Ref 'AWS::NoValue']
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: 
+                  - !Ref MigrationNotificationsTopic
+                  - !Ref LambdaDLQTopic
+                  - !If [DeployGovernance, !Ref ComplianceNotificationsTopic, !Ref 'AWS::NoValue']
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt MigrationKMSKey.Arn
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                  - s3:GetObject
+                Resource: !Sub '${MigrationLogsBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:DeleteItem
+                Resource: 
+                  - !GetAtt MigrationJobsTable.Arn
+                  - !GetAtt VolumeCompletionTrackingTable.Arn
+                  - !GetAtt VolumeProcessingStateTable.Arn
+              # Resource: '*' required — EventBridge Scheduler schedule names are
+              # generated dynamically at runtime and cannot be known at deploy time.
+              - Effect: Allow
+                Action:
+                  - scheduler:DeleteSchedule
+                  - scheduler:GetSchedule
+                Resource: '*'
+
+  # Shared library included directly in function packages
+
+  # Region Resolver Lambda Function
+  RegionResolverFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-region-resolver
+      Runtime: python3.12
+      Handler: region_resolver.lambda_handler
+      Role: !GetAtt RegionResolverRole.Arn
+      Timeout: 60
+      MemorySize: 128
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/region_resolver.zip'
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: RegionResolver
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # IAM Role for Region Resolver
+  RegionResolverRole:
+    Type: AWS::IAM::Role
+    Condition: DeployMigration
+    Properties:
+      RoleName: !Sub 'EBSRegionResolverRole-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RegionResolverPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Resource: '*' required — ec2:DescribeRegions does not support resource-level permissions.
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeRegions
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref LambdaDLQTopic
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt MigrationKMSKey.Arn
+
+  # Enhanced Cost Analyzer Lambda Function
+  CostAnalyzerFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-cost-analyzer
+      Runtime: python3.12
+      Handler: cost_analyzer.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      # Shared library included in function package
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          SNS_TOPIC_ARN: !Ref MigrationNotificationsTopic
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+          JOBS_TABLE: !Ref MigrationJobsTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/cost_analyzer.zip'
+      Tags:
+        - Key: Project
+          Value: EBS-GP2-GP3-Migration
+        - Key: Component
+          Value: CostAnalyzer
+        - Key: CostCenter
+          Value: Infrastructure
+        - Key: Environment
+          Value: Production
+        - Key: Owner
+          Value: CloudOps
+
+  # Enhanced Volume Discoverer Lambda Function
+  VolumeDiscovererFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-volume-discoverer
+      Runtime: python3.12
+      Handler: volume_discoverer.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 1024
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      # Shared library included in function package
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          MAX_WORKERS: '4'
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+          JOBS_TABLE: !Ref MigrationJobsTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/volume_discoverer.zip'
+
+  # Enhanced Migration Orchestrator Lambda Function
+  MigrationOrchestratorFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-migration-orchestrator
+      Runtime: python3.12
+      Handler: migration_orchestrator.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 1024
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      # Shared library included in function package
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          SAFE_MODE: !Ref EnableSafeMode
+          SNS_TOPIC_ARN: !Ref MigrationNotificationsTopic
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+          DEFAULT_BATCH_SIZE: !Ref DefaultBatchSize
+          JOBS_TABLE: !Ref MigrationJobsTable
+          PROCESSING_STATE_TABLE: !Ref VolumeProcessingStateTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/migration_orchestrator.zip'
+
+  # NEW: Workflow Orchestrator Lambda Function
+  WorkflowOrchestratorFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-workflow-orchestrator
+      Runtime: python3.12
+      Handler: migration_workflow_orchestrator.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 1024
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      # Shared library included in function package
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          SNS_TOPIC_ARN: !Ref MigrationNotificationsTopic
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+          AUTO_APPROVAL_THRESHOLD: !Ref AutoApprovalThreshold
+          COST_ANALYZER_FUNCTION: !Ref CostAnalyzerFunction
+          VOLUME_DISCOVERER_FUNCTION: !Ref VolumeDiscovererFunction
+          MIGRATION_ORCHESTRATOR_FUNCTION: !Ref MigrationOrchestratorFunction
+          COMPLIANCE_MONITOR_FUNCTION: !If [DeployGovernance, !Ref ComplianceMonitorFunction, '']
+          JOBS_TABLE: !Ref MigrationJobsTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/migration_workflow_orchestrator.zip'
+
+  # NEW: Output Formatter Lambda Function
+  OutputFormatterFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-output-formatter
+      Runtime: python3.12
+      Handler: output_formatter.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/output_formatter.zip'
+
+  # NEW: CSV Report Generator Lambda Function
+  CSVReportGeneratorFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-csv-report-generator
+      Runtime: python3.12
+      Handler: csv_report_generator.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/csv_report_generator.zip'
+
+  # Phase 2: Completion Tracker Lambda Function
+  CompletionTrackerFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-completion-tracker
+      Runtime: python3.12
+      Handler: completion_tracker.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          SNS_TOPIC_ARN: !Ref MigrationNotificationsTopic
+          S3_LOG_BUCKET: !Ref MigrationLogsBucket
+          JOBS_TABLE: !Ref MigrationJobsTable
+          COMPLETION_TRACKING_TABLE: !Ref VolumeCompletionTrackingTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/completion_tracker.zip'
+
+  # Phase 2: Progress Notifier Lambda Function
+  ProgressNotifierFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployMigration
+    Properties:
+      FunctionName: ebs-progress-notifier
+      Runtime: python3.12
+      Handler: progress_notifier.lambda_handler
+      Role: !GetAtt MigrationLambdaRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          SNS_TOPIC_ARN: !Ref MigrationNotificationsTopic
+          JOBS_TABLE: !Ref MigrationJobsTable
+          COMPLETION_TRACKING_TABLE: !Ref VolumeCompletionTrackingTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/progress_notifier.zip'
+
+  # Compliance Monitor Lambda Function (Enhanced)
+  ComplianceMonitorFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployGovernance
+    Properties:
+      FunctionName: ebs-compliance-monitor
+      Runtime: python3.12
+      Handler: compliance_monitor.lambda_handler
+      Role: !GetAtt ComplianceMonitorRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      # Shared library included in function package
+      Environment:
+        Variables:
+          LOG_LEVEL: INFO
+          SNS_TOPIC_ARN: !Ref ComplianceNotificationsTopic
+          PENDING_NOTIFICATIONS_TABLE: !Ref PendingNotificationsTable
+      Code:
+        S3Bucket: !Ref S3Bucket
+        S3Key: !Sub '${S3KeyPrefix}/compliance_monitor.zip'
+
+  # IAM Role for Compliance Monitor
+  ComplianceMonitorRole:
+    Type: AWS::IAM::Role
+    Condition: DeployGovernance
+    Properties:
+      RoleName: !Sub 'EBSComplianceRole-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWS_ConfigRole
+      Policies:
+        - PolicyName: ComplianceMonitorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Resource: '*' — ec2:Describe* and config:PutEvaluations do not support
+              # resource-level permissions per AWS Service Authorization Reference.
+              # organizations:ListPolicies has no resource type; organizations:DescribePolicy
+              # requires policy ARNs but SCP policy IDs are unknown at deploy time.
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeVolumesModifications
+                  - config:PutEvaluations
+                  - organizations:ListPolicies
+                  - organizations:DescribePolicy
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: 
+                  - !Ref ComplianceNotificationsTopic
+                  - !Ref LambdaDLQTopic
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt MigrationKMSKey.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Scan
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                Resource: !GetAtt PendingNotificationsTable.Arn
+
+  # Step Functions State Machine for Complete Workflow
+  MigrationStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Condition: DeployMigration
+    Properties:
+      StateMachineName: EBS-GP2-GP3-Complete-Migration-Workflow
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Complete EBS GP2 to GP3 Migration Workflow with Cost Analysis and Auto-Approval",
+          "StartAt": "ResolveRegions",
+          "States": {
+            "ResolveRegions": {
+              "Type": "Task",
+              "Resource": "${RegionResolverFunction.Arn}",
+              "ResultPath": "$.resolved",
+              "Next": "GenerateJobId",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ]
+            },
+            "GenerateJobId": {
+              "Type": "Pass",
+              "Parameters": {
+                "job_id.$": "States.UUID()",
+                "regions.$": "$.resolved.regions",
+                "skip_root.$": "$.resolved.skip_root",
+                "dry_run.$": "$.resolved.dry_run",
+                "tag_filters.$": "$.resolved.tag_filters"
+              },
+              "Next": "ParallelRegionalDiscovery"
+            },
+            "ParallelRegionalDiscovery": {
+              "Type": "Map",
+              "ItemsPath": "$.regions",
+              "MaxConcurrency": 10,
+              "Parameters": {
+                "region.$": "$$.Map.Item.Value",
+                "job_id.$": "$.job_id",
+                "skip_root.$": "$.skip_root",
+                "tag_filters.$": "$.tag_filters"
+              },
+              "Iterator": {
+                "StartAt": "DiscoverRegion",
+                "States": {
+                  "DiscoverRegion": {
+                    "Type": "Task",
+                    "Resource": "${VolumeDiscovererFunction.Arn}",
+                    "Retry": [
+                      {
+                        "ErrorEquals": ["States.TaskFailed"],
+                        "IntervalSeconds": 30,
+                        "MaxAttempts": 3,
+                        "BackoffRate": 2.0
+                      }
+                    ],
+                    "End": true
+                  }
+                }
+              },
+              "ResultPath": "$.regional_discovery_results",
+              "Next": "AggregateDiscoveryResults"
+            },
+            "AggregateDiscoveryResults": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${OutputFormatterFunction.Arn}",
+                "Payload": {
+                  "action": "aggregate_discovery",
+                  "job_id.$": "$.job_id",
+                  "regional_discovery_results.$": "$.regional_discovery_results",
+                  "dry_run.$": "$.dry_run"
+                }
+              },
+              "ResultPath": "$.aggregation_result",
+              "Next": "ExtractDiscoveryJob"
+            },
+            "ExtractDiscoveryJob": {
+              "Type": "Pass",
+              "Parameters": {
+                "discovery_job.$": "$.aggregation_result.Payload"
+              },
+              "Next": "CheckVolumesFound"
+            },
+            "CheckVolumesFound": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.discovery_job.summary.total_gp2_volumes",
+                  "NumericEquals": 0,
+                  "Next": "NoVolumesFound"
+                }
+              ],
+              "Default": "AnalyzeCosts"
+            },
+            "NoVolumesFound": {
+              "Type": "Pass",
+              "Result": {
+                "status": "completed",
+                "message": "No GP2 volumes found for migration"
+              },
+              "End": true
+            },
+            "AnalyzeCosts": {
+              "Type": "Task",
+              "Resource": "${CostAnalyzerFunction.Arn}",
+              "Parameters": {
+                "discovery_job.$": "$.discovery_job"
+              },
+              "ResultPath": "$.cost_analysis",
+              "Next": "PreserveDryRun",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 30,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ]
+            },
+            "PreserveDryRun": {
+              "Type": "Pass",
+              "Parameters": {
+                "discovery_job.$": "$.discovery_job",
+                "cost_analysis.$": "$.cost_analysis",
+                "dry_run.$": "$.discovery_job.dry_run"
+              },
+              "Next": "CheckDryRun"
+            },
+            "CheckDryRun": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.dry_run",
+                  "BooleanEquals": true,
+                  "Next": "DryRunComplete"
+                }
+              ],
+              "Default": "PrepareParallelMigration"
+            },
+            "DryRunComplete": {
+              "Type": "Task",
+              "Resource": "${OutputFormatterFunction.Arn}",
+              "Parameters": {
+                "discovery_job.$": "$.discovery_job",
+                "cost_analysis.$": "$.cost_analysis",
+                "timestamp.$": "$$.State.EnteredTime"
+              },
+              "ResultPath": "$.formatted_output",
+              "Next": "GenerateCSVReports"
+            },
+            "GenerateCSVReports": {
+              "Type": "Task",
+              "Resource": "${CSVReportGeneratorFunction.Arn}",
+              "Parameters": {
+                "discovery_job.$": "$.discovery_job",
+                "cost_analysis.$": "$.cost_analysis",
+                "s3_bucket": "${MigrationLogsBucket}",
+                "report_type": "dry_run"
+              },
+              "ResultPath": "$.csv_reports",
+              "End": true
+            },
+            "PrepareParallelMigration": {
+              "Type": "Pass",
+              "Parameters": {
+                "job_id.$": "$.discovery_job.job_id",
+                "s3_bucket.$": "$.discovery_job.s3_bucket",
+                "regional_results.$": "$.discovery_job.regional_results",
+                "discovery_job.$": "$.discovery_job",
+                "cost_analysis.$": "$.cost_analysis"
+              },
+              "Next": "ParallelRegionalMigrations"
+            },
+            "ParallelRegionalMigrations": {
+              "Type": "Map",
+              "ItemsPath": "$.regional_results",
+              "MaxConcurrency": 10,
+              "ResultPath": "$.regional_migration_results",
+              "Parameters": {
+                "region_data.$": "$$.Map.Item.Value",
+                "job_id.$": "$.job_id",
+                "s3_bucket.$": "$.s3_bucket"
+              },
+              "Iterator": {
+                "StartAt": "CheckRegionHasVolumes",
+                "States": {
+                  "CheckRegionHasVolumes": {
+                    "Type": "Choice",
+                    "Choices": [
+                      {
+                        "Variable": "$.region_data.count",
+                        "NumericGreaterThan": 0,
+                        "Next": "CheckRegionSize"
+                      }
+                    ],
+                    "Default": "SkipRegion"
+                  },
+                  "SkipRegion": {
+                    "Type": "Pass",
+                    "Result": {
+                      "status": "skipped",
+                      "reason": "No volumes in region"
+                    },
+                    "End": true
+                  },
+                  "CheckRegionSize": {
+                    "Type": "Choice",
+                    "Choices": [
+                      {
+                        "Variable": "$.region_data.count",
+                        "NumericGreaterThan": 700,
+                        "Next": "PrepareChunks"
+                      }
+                    ],
+                    "Default": "MigrateRegion"
+                  },
+                  "PrepareChunks": {
+                    "Type": "Task",
+                    "Resource": "arn:aws:states:::lambda:invoke",
+                    "Parameters": {
+                      "FunctionName": "${OutputFormatterFunction.Arn}",
+                      "Payload": {
+                        "action": "prepare_migration_chunks",
+                        "region_data.$": "$.region_data",
+                        "job_id.$": "$.job_id",
+                        "s3_bucket.$": "$.s3_bucket",
+                        "chunk_size": 700
+                      }
+                    },
+                    "ResultSelector": {
+                      "chunks.$": "$.Payload.chunks",
+                      "job_id.$": "$.Payload.job_id",
+                      "s3_bucket.$": "$.Payload.s3_bucket"
+                    },
+                    "ResultPath": "$.chunk_data",
+                    "Next": "NestedMapMigration"
+                  },
+                  "NestedMapMigration": {
+                    "Type": "Map",
+                    "ItemsPath": "$.chunk_data.chunks",
+                    "MaxConcurrency": 2,
+                    "Parameters": {
+                      "chunk.$": "$$.Map.Item.Value",
+                      "job_id.$": "$.chunk_data.job_id",
+                      "s3_bucket.$": "$.chunk_data.s3_bucket"
+                    },
+                    "Iterator": {
+                      "StartAt": "MigrateChunk",
+                      "States": {
+                        "MigrateChunk": {
+                          "Type": "Task",
+                          "Resource": "${MigrationOrchestratorFunction.Arn}",
+                          "Parameters": {
+                            "region.$": "$.chunk.region",
+                            "job_id.$": "$.job_id",
+                            "s3_bucket.$": "$.s3_bucket",
+                            "volume_ids.$": "$.chunk.volume_ids",
+                            "dry_run": false,
+                            "batch_size": 40,
+                            "source": "step_functions_nested_map"
+                          },
+                          "Retry": [
+                            {
+                              "ErrorEquals": ["States.TaskFailed"],
+                              "IntervalSeconds": 60,
+                              "MaxAttempts": 2,
+                              "BackoffRate": 2.0
+                            }
+                          ],
+                          "End": true
+                        }
+                      }
+                    },
+                    "End": true
+                  },
+                  "MigrateRegion": {
+                    "Type": "Task",
+                    "Resource": "${MigrationOrchestratorFunction.Arn}",
+                    "Parameters": {
+                      "region.$": "$.region_data.region",
+                      "job_id.$": "$.job_id",
+                      "s3_bucket.$": "$.s3_bucket",
+                      "dry_run": false,
+                      "batch_size": 40,
+                      "source": "step_functions_parallel"
+                    },
+                    "End": true,
+                    "Retry": [
+                      {
+                        "ErrorEquals": ["States.TaskFailed"],
+                        "IntervalSeconds": 60,
+                        "MaxAttempts": 2,
+                        "BackoffRate": 2.0
+                      }
+                    ]
+                  }
+                }
+              },
+              "Next": "SendFinalNotification"
+            },
+            "SendFinalNotification": {
+              "Type": "Task",
+              "Resource": "${WorkflowOrchestratorFunction.Arn}",
+              "Parameters": {
+                "execution_mode": "send_notification_only",
+                "job_id.$": "$.job_id",
+                "discovery_job.$": "$.discovery_job",
+                "cost_analysis.$": "$.cost_analysis",
+                "regional_migration_results.$": "$.regional_migration_results"
+              },
+              "ResultPath": "$.notification_result",
+              "Next": "GeneratePostMigrationReports"
+            },
+            "GeneratePostMigrationReports": {
+              "Type": "Task",
+              "Resource": "${CSVReportGeneratorFunction.Arn}",
+              "Parameters": {
+                "discovery_job.$": "$.discovery_job",
+                "cost_analysis.$": "$.cost_analysis",
+                "job_id.$": "$.job_id",
+                "s3_bucket": "${MigrationLogsBucket}",
+                "report_type": "post_migration"
+              },
+              "End": true
+            }
+          }
+        }
+
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Condition: DeployMigration
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Using !Sub with known function names to avoid circular dependency
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-region-resolver'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-cost-analyzer'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-volume-discoverer'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-migration-orchestrator'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-workflow-orchestrator'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-output-formatter'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-csv-report-generator'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-completion-tracker'
+                  - !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-progress-notifier'
+                  - !If [DeployGovernance, !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:ebs-compliance-monitor', !Ref 'AWS::NoValue']
+
+  # AWS Config Rule for GP2 Detection
+  GP2ComplianceConfigRule:
+    Type: AWS::Config::ConfigRule
+    Condition: DeployGovernance
+    DependsOn:
+      - ConfigRulePermission
+      - ConfigRecorder
+      - ConfigDeliveryChannel
+    Properties:
+      ConfigRuleName: ebs-gp2-compliance-check
+      Description: Detects GP2 volumes and marks them as non-compliant
+      Scope:
+        ComplianceResourceTypes:
+          - AWS::EC2::Volume
+      Source:
+        Owner: CUSTOM_LAMBDA
+        SourceIdentifier: !GetAtt ComplianceMonitorFunction.Arn
+        SourceDetails:
+          - EventSource: aws.config
+            MessageType: ConfigurationItemChangeNotification
+          - EventSource: aws.config
+            MessageType: OversizedConfigurationItemChangeNotification
+
+  ConfigRulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployGovernance
+    Properties:
+      FunctionName: !Ref ComplianceMonitorFunction
+      Action: lambda:InvokeFunction
+      Principal: config.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # S3 Bucket for AWS Config
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Condition: DeployGovernance
+    Properties:
+      BucketName: !Sub 'ebs-config-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: DeployGovernance
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSConfigBucketPermissionsCheck
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt ConfigBucket.Arn
+          - Sid: AWSConfigBucketExistenceCheck
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:ListBucket
+            Resource: !GetAtt ConfigBucket.Arn
+          - Sid: AWSConfigBucketPutObject
+            Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${ConfigBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+          - Sid: EnforceSecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ConfigBucket.Arn
+              - !Sub '${ConfigBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  # IAM Role for AWS Config Service
+  ConfigServiceRole:
+    Type: AWS::IAM::Role
+    Condition: DeployGovernance
+    Properties:
+      RoleName: !Sub 'AWSConfigRole-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWS_ConfigRole
+      Policies:
+        - PolicyName: ConfigS3Policy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetBucketVersioning
+                Resource:
+                  - !GetAtt ConfigBucket.Arn
+                  - !Sub '${ConfigBucket.Arn}/*'
+
+  # Configuration Recorder
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Condition: DeployGovernance
+    Properties:
+      Name: ebs-volume-recorder
+      RoleARN: !GetAtt ConfigServiceRole.Arn
+      RecordingGroup:
+        ResourceTypes:
+          - AWS::EC2::Volume
+
+  # Delivery Channel
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Condition: DeployGovernance
+    Properties:
+      Name: ebs-config-delivery
+      S3BucketName: !Ref ConfigBucket
+
+  # Lambda to Start Config Recorder
+  StartRecorderFunction:
+    Type: AWS::Lambda::Function
+    Condition: DeployGovernance
+    Properties:
+      FunctionName: config-recorder-starter
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt StartRecorderRole.Arn
+      Timeout: 60
+      DeadLetterConfig:
+        TargetArn: !Ref LambdaDLQTopic
+      KmsKeyArn: !GetAtt MigrationKMSKey.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          
+          config = boto3.client('config')
+          
+          def handler(event, context):
+              try:
+                  if event['RequestType'] in ['Create', 'Update']:
+                      recorder_name = event['ResourceProperties']['RecorderName']
+                      config.start_configuration_recorder(ConfigurationRecorderName=recorder_name)
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                  elif event['RequestType'] == 'Delete':
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+
+  StartRecorderRole:
+    Type: AWS::IAM::Role
+    Condition: DeployGovernance
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: StartRecorderPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # config:StartConfigurationRecorder supports resource-level permissions
+              # (ConfigurationRecorder ARN), but the ARN includes an auto-generated RecorderId
+              # that is only known after creation. Using wildcard to match recorder name.
+              - Effect: Allow
+                Action:
+                  - config:StartConfigurationRecorder
+                Resource: !Sub 'arn:aws:config:${AWS::Region}:${AWS::AccountId}:configuration-recorder/ebs-volume-recorder/*'
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref LambdaDLQTopic
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt MigrationKMSKey.Arn
+
+  StartConfigRecorder:
+    Type: Custom::StartRecorder
+    Condition: DeployGovernance
+    DependsOn:
+      - ConfigRecorder
+      - ConfigDeliveryChannel
+    Properties:
+      ServiceToken: !GetAtt StartRecorderFunction.Arn
+      RecorderName: ebs-volume-recorder
+
+  # Phase 2: EventBridge Rule for EBS Volume Completion Tracking
+  EBSVolumeCompletionEventRule:
+    Type: AWS::Events::Rule
+    Condition: DeployMigration
+    Properties:
+      Name: ebs-volume-modification-completion
+      Description: Tracks EBS volume modification completion for migration monitoring
+      EventPattern:
+        source: ['aws.ec2']
+        detail-type: ['EBS Volume Modification State Change']
+        detail:
+          modification-state: ['completed', 'failed']
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CompletionTrackerFunction.Arn
+          Id: VolumeCompletionTracker
+
+  # EventBridge Rule for Config Compliance Notifications
+  ConfigComplianceNotificationRule:
+    Type: AWS::Events::Rule
+    Condition: DeployGovernance
+    Properties:
+      Name: config-gp2-compliance-notification
+      Description: Queue GP2 volumes for batch notification
+      EventPattern:
+        source: ['aws.config']
+        detail-type: ['Config Rules Compliance Change']
+        detail:
+          configRuleName: ['ebs-gp2-compliance-check']
+          newEvaluationResult:
+            complianceType: ['NON_COMPLIANT']
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ComplianceMonitorFunction.Arn
+          Id: ComplianceNotification
+
+  ConfigComplianceEventBridgePermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployGovernance
+    Properties:
+      FunctionName: !Ref ComplianceMonitorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ConfigComplianceNotificationRule.Arn
+
+  # Batch Notification Schedule Rule
+  BatchNotificationScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: DeployGovernance
+    Properties:
+      Name: ebs-batch-notification-schedule
+      Description: Sends batched GP2 compliance notifications
+      ScheduleExpression: !If
+        - BatchInterval1h
+        - 'rate(1 hour)'
+        - !If
+          - BatchInterval6h
+          - 'rate(6 hours)'
+          - 'rate(1 day)'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ComplianceMonitorFunction.Arn
+          Id: BatchNotificationTarget
+          Input: '{"action":"send_batch_notification"}'
+
+  BatchNotificationPermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployGovernance
+    Properties:
+      FunctionName: !Ref ComplianceMonitorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BatchNotificationScheduleRule.Arn
+
+  # Phase 2: EventBridge Rule for Progress Notifications (Every 30 Minutes)
+  ProgressNotifierScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: DeployMigration
+    Properties:
+      Name: ebs-progress-notifier-schedule
+      Description: Triggers progress notifications every 30 minutes
+      ScheduleExpression: 'rate(30 minutes)'
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt ProgressNotifierFunction.Arn
+          Id: ProgressNotifierTarget
+
+  # Phase 2: EventBridge Permission for Progress Notifier
+  ProgressNotifierEventBridgePermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployMigration
+    Properties:
+      FunctionName: !Ref ProgressNotifierFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ProgressNotifierScheduleRule.Arn
+
+  # Phase 2: EventBridge Permission for Completion Tracker
+  CompletionTrackerEventBridgePermission:
+    Type: AWS::Lambda::Permission
+    Condition: DeployMigration
+    Properties:
+      FunctionName: !Ref CompletionTrackerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EBSVolumeCompletionEventRule.Arn
+
+  # Scheduled Discovery Rule
+  ScheduledDiscoveryRule:
+    Type: AWS::Events::Rule
+    Condition: DeployMigration
+    Properties:
+      Name: ebs-gp2-weekly-discovery-workflow
+      Description: Weekly complete workflow execution for GP2 discovery and cost analysis
+      ScheduleExpression: 'cron(0 9 ? * MON *)'  # Every Monday at 9 AM UTC
+      State: ENABLED
+      Targets:
+        - Arn: !Ref MigrationStateMachine
+          Id: WeeklyWorkflowTarget
+          RoleArn: !GetAtt ScheduledExecutionRole.Arn
+          Input: |
+            {
+              "all_regions": true,
+              "skip_root": true,
+              "dry_run": true,
+              "scheduled": true
+            }
+
+  ScheduledExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: DeployMigration
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ScheduledExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !Ref MigrationStateMachine
+
+  # Service Control Policy (Optional)
+  # Note: SCPs can only prevent GP2 creation, not modification to GP2 (AWS limitation)
+  GP2PreventionSCP:
+    Type: AWS::Organizations::Policy
+    Condition: DeploySCP
+    Properties:
+      Name: PreventGP2VolumeCreation
+      Description: Prevents creation of GP2 volumes organization-wide (Note - cannot block modifications to GP2 due to AWS SCP limitations)
+      Type: SERVICE_CONTROL_POLICY
+      Content: |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "DenyGP2VolumeCreation",
+              "Effect": "Deny",
+              "Action": [
+                "ec2:CreateVolume",
+                "ec2:RunInstances"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "ec2:VolumeType": "gp2"
+                }
+              }
+            }
+          ]
+        }
+
+
+
+  # CloudWatch Log Groups
+  RegionResolverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-region-resolver
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  WorkflowOrchestratorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-workflow-orchestrator
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  OutputFormatterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-output-formatter
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  CSVReportGeneratorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-csv-report-generator
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  CostAnalyzerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-cost-analyzer
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  VolumeDiscovererLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-volume-discoverer
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  MigrationOrchestratorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-migration-orchestrator
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  ComplianceMonitorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployGovernance
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-compliance-monitor
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  # Phase 2: CloudWatch Log Groups
+  CompletionTrackerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-completion-tracker
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+  ProgressNotifierLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: DeployMigration
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/ebs-progress-notifier
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt MigrationKMSKey.Arn
+
+Outputs:
+  RegionResolverFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Region Resolver Lambda function
+    Value: !GetAtt RegionResolverFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-RegionResolverArn'
+
+  WorkflowOrchestratorFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Workflow Orchestrator Lambda function
+    Value: !GetAtt WorkflowOrchestratorFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-WorkflowOrchestratorArn'
+
+  OutputFormatterFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Output Formatter Lambda function
+    Value: !GetAtt OutputFormatterFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-OutputFormatterArn'
+
+  CSVReportGeneratorFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the CSV Report Generator Lambda function
+    Value: !GetAtt CSVReportGeneratorFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CSVReportGeneratorArn'
+
+  MigrationStateMachineArn:
+    Condition: DeployMigration
+    Description: ARN of the Step Functions state machine for complete workflow
+    Value: !Ref MigrationStateMachine
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachineArn'
+
+  CostAnalyzerFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Enhanced Cost Analyzer Lambda function
+    Value: !GetAtt CostAnalyzerFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CostAnalyzerArn'
+
+  VolumeDiscovererFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Enhanced Volume Discoverer Lambda function
+    Value: !GetAtt VolumeDiscovererFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-VolumeDiscovererArn'
+
+  MigrationOrchestratorFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Enhanced Migration Orchestrator Lambda function
+    Value: !GetAtt MigrationOrchestratorFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-MigrationOrchestratorArn'
+
+  SNSTopicArn:
+    Condition: DeployMigration
+    Description: ARN of the SNS topic for notifications
+    Value: !Ref MigrationNotificationsTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-SNSTopicArn'
+
+  S3BucketName:
+    Condition: DeployMigration
+    Description: Name of the S3 bucket for migration logs
+    Value: !Ref MigrationLogsBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-S3BucketName'
+
+
+
+  ComplianceMonitorFunctionArn:
+    Condition: DeployGovernance
+    Description: ARN of the Enhanced Compliance Monitor Lambda function
+    Value: !GetAtt ComplianceMonitorFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ComplianceMonitorArn'
+
+  ConfigRuleName:
+    Condition: DeployGovernance
+    Description: Name of the AWS Config rule for GP2 compliance
+    Value: !Ref GP2ComplianceConfigRule
+    Export:
+      Name: !Sub '${AWS::StackName}-ConfigRuleName'
+
+  ComplianceNotificationTopicArn:
+    Condition: DeployGovernance
+    Description: ARN of the compliance notifications SNS topic
+    Value: !Ref ComplianceNotificationsTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-ComplianceTopicArn'
+
+  ConfigBucketName:
+    Condition: DeployGovernance
+    Description: S3 bucket for AWS Config snapshots
+    Value: !Ref ConfigBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ConfigBucket'
+
+  ConfigRecorderName:
+    Condition: DeployGovernance
+    Description: AWS Config recorder name
+    Value: !Ref ConfigRecorder
+    Export:
+      Name: !Sub '${AWS::StackName}-ConfigRecorder'
+
+  SCPPolicyId:
+    Condition: DeploySCP
+    Description: ID of the GP2 prevention Service Control Policy
+    Value: !Ref GP2PreventionSCP
+    Export:
+      Name: !Sub '${AWS::StackName}-SCPPolicyId'
+
+  ReportsS3Bucket:
+    Condition: DeployMigration
+    Description: S3 bucket for CSV reports
+    Value: !Ref MigrationLogsBucket
+
+  CompletionTrackerFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Completion Tracker Lambda function
+    Value: !GetAtt CompletionTrackerFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-CompletionTrackerArn'
+
+  ProgressNotifierFunctionArn:
+    Condition: DeployMigration
+    Description: ARN of the Progress Notifier Lambda function
+    Value: !GetAtt ProgressNotifierFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ProgressNotifierArn'
+
+  VolumeCompletionTrackingTableName:
+    Condition: DeployMigration
+    Description: Name of the Volume Completion Tracking DynamoDB table
+    Value: !Ref VolumeCompletionTrackingTable
+    Export:
+      Name: !Sub '${AWS::StackName}-CompletionTrackingTable'
+
+
+
+  DeploymentStatus:
+    Description: Deployment includes migration workflow and Config governance
+    Value: Complete
