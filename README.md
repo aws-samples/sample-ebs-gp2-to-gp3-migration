@@ -1,4 +1,4 @@
-# Automate EBS gp2 to gp3 Migration at Scale with AWS Serverless
+# Automate EBS gp2 to gp3 Migration at Scale with AWS Step Functions and AWS Lambda
 
 Automated serverless solution for migrating EBS GP2 volumes to GP3 at scale.
 
